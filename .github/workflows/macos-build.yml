@@ -26,20 +26,77 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
       HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+      # Without the first two, ccache skips every file that uses a precompiled header, which is
+      # nearly all of them (https://ccache.dev/manual/latest.html#_precompiled_headers; the
+      # other half is -fno-pch-timestamp under Configure).  The others: a fresh checkout has new
+      # file times, and a runner image reinstalls the same compiler.
+      CCACHE_SLOPPINESS: pch_defines,time_macros,include_file_mtime,include_file_ctime
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 3G
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.ref }}
-          fetch-depth: 1
-
-      - name: Install dependencies
+      # Homebrew works while the source and the caches are fetched; "Install dependencies" waits for it.
+      - name: Start installing dependencies
         run: |
+          cat > "$RUNNER_TEMP/brew.sh" <<'EOF'
           brew update > /dev/null
           brew install cmake ninja ccache pkgconf \
             boost cairo pixman glew glm libgit2 libngspice opencascade \
             protobuf abseil wxwidgets zstd curl openssl@3 \
             freetype harfbuzz fontconfig gettext sqlite tbb unixodbc \
-            glslang spirv-tools spirv-cross vulkan-headers python@3.12 || true
+            glslang spirv-tools spirv-cross vulkan-headers python@3.12
+          touch "$RUNNER_TEMP/brew.done"
+          EOF
+          nohup bash "$RUNNER_TEMP/brew.sh" > "$RUNNER_TEMP/brew.log" 2>&1 &
+
+      # Tests, demos, translations, docs and the server are most of the repository, and this build
+      # uses two things of them (common/CMakeLists.txt).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 1
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/qa/
+            !/demos/
+            !/translation/
+            !/docs/
+            !/server/
+            /server/static/dist/desktop-parts.html
+            /server/vendor/junction-engine/
+
+      - name: ccache (restore)
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-macos-v2-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-macos-v2-${{ github.sha }}-
+            ccache-macos-v2-
+
+      - name: nng (cache)
+        id: nng
+        uses: actions/cache@v4
+        with:
+          path: ~/nng1
+          key: nng-1.11-macos-15
+
+      - name: Rust version
+        id: rust
+        run: echo "version=$(rustc -V | tr -c 'A-Za-z0-9.\n' -)" >> "$GITHUB_OUTPUT"
+
+      - name: Engine host (cache)
+        id: engine-host
+        uses: actions/cache@v4
+        with:
+          path: build/engine-host-target
+          key: engine-host-macos-${{ steps.rust.outputs.version }}-${{ hashFiles('tools/engine-host/**') }}
+          restore-keys: engine-host-macos-${{ steps.rust.outputs.version }}-
+
+      - name: Install dependencies
+        run: |
+          for i in $(seq 1 600); do [ -e "$RUNNER_TEMP/brew.done" ] && break; sleep 1; done
+          cat "$RUNNER_TEMP/brew.log"
           # brew exits non-zero when a formula is already installed and only
           # needs linking; check what the build needs is really there.
           for f in cmake ninja ccache boost cairo glew glm libgit2 libngspice opencascade protobuf wxwidgets zstd curl sqlite glslang spirv-tools spirv-cross vulkan-headers; do
@@ -52,6 +109,7 @@ jobs:
       - name: Build nng 1.x
         # Homebrew ships nng 2, which dropped the nng/protocol/... headers
         # KiCad's IPC API uses.  A static 1.x needs no bundling.
+        if: steps.nng.outputs.cache-hit != 'true'
         run: |
           brew uninstall --ignore-dependencies nng 2>/dev/null || true
           curl -sSL https://github.com/nanomsg/nng/archive/refs/tags/v1.11.tar.gz | tar xz
@@ -62,20 +120,21 @@ jobs:
           cmake --install nng-build > /dev/null
           ls $HOME/nng1/include/nng/protocol/reqrep0/rep.h $HOME/nng1/lib/libnng.a
 
-      - name: ccache (restore)
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/Library/Caches/ccache
-          key: ccache-macos-${{ github.sha }}
-          restore-keys: ccache-macos-
-
       - name: Configure
         run: |
+          # Cargo goes by file times: an unchanged engine host is older than its cached build.
+          if [ "${{ steps.engine-host.outputs.cache-hit }}" = true ]; then
+            find tools/engine-host -exec touch -t 200001010000 {} +
+          fi
           B=$(brew --prefix)
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJCXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_CXX_FLAGS=-Xclang -fno-pch-timestamp" \
+            "-DCMAKE_OBJCXX_FLAGS=-Xclang -fno-pch-timestamp" \
             -DCMAKE_PREFIX_PATH="$B" \
             -DwxWidgets_CONFIG_EXECUTABLE="$B/bin/wx-config" \
             -DOCC_INCLUDE_DIR="$B/opt/opencascade/include/opencascade" \
@@ -101,19 +160,29 @@ jobs:
 
       - name: Build
         # -k 0: report every failing file in one run, not only the first.
-        run: cmake --build build -- -k 0
+        run: |
+          ccache -z > /dev/null
+          cmake --build build -- -k 0
+
+      - name: ccache (statistics)
+        id: ccache
+        if: always()
+        run: |
+          ccache -s -v
+          echo "misses=$(ccache --print-stats | awk '$1 == "cache_miss" {print $2}')" >> "$GITHUB_OUTPUT"
 
       # Save right after the compile so a later failure keeps the warm cache.
       - name: ccache (save)
         uses: actions/cache/save@v4
-        if: always()
+        # a handful (the files with the version in them) is not worth another copy
+        if: always() && steps.ccache.outputs.misses > 25
         with:
           path: ~/Library/Caches/ccache
-          key: ccache-macos-${{ github.sha }}
+          key: ccache-macos-v2-${{ github.sha }}-${{ github.run_id }}
 
       - name: Package DMG
         run: |
-          python3 packaging/macos/package_macos.py build dist
+          python3 -u packaging/macos/package_macos.py build dist
           ls -la dist
 
       - name: Check the bundle loads nothing from Homebrew
